@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Curling — Ice · Stone · Glory</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0f2a3d; font-family: system-ui, sans-serif; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  #hud { position: fixed; top: 0; left: 0; right: 0; z-index: 5; pointer-events: none; }
+  #hud .hudbar, #hud .msg, #hud .controls { pointer-events: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 6px 10px; }
+  #hud .hudbar { background: rgba(10,30,45,0.85); color: #fff; font-size: 14px; }
+  #hud .msg { background: rgba(255,255,255,0.9); color: #123; font-size: 14px; justify-content: center; }
+  #hud .controls { position: fixed; bottom: 0; left: 0; right: 0; background: rgba(10,30,45,0.85); color: #fff; justify-content: center; }
+  button { padding: 8px 14px; border: 0; border-radius: 8px; background: #e8f4fa; color: #123; font-size: 15px; cursor: pointer; }
+  button.primary, button.big.sel { background: #f59e0b; color: #fff; font-weight: bold; }
+  button.big { padding: 12px 18px; font-size: 17px; }
+  #throwBtn { background: #ef4444; color: #fff; font-weight: bold; padding: 12px 26px; }
+  #sweepBtn { background: #22c55e; color: #fff; font-weight: bold; padding: 12px 26px; }
+  button:disabled { opacity: 0.4; }
+  #overlay { position: fixed; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center; background: rgba(8,25,38,0.55); }
+  #overlay[hidden] { display: none; }
+  .card { background: #fff; color: #123; border-radius: 16px; padding: 24px 28px; max-width: 520px; width: 92%; text-align: center; }
+  .card h1 { margin: 0; font-size: 44px; letter-spacing: 4px; }
+  .card h2 { margin: 0 0 10px; }
+  .card .sub { color: #567; margin: 4px 0 16px; }
+  .card .row { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 10px 0; }
+  .card label { display: block; margin: 8px 0; }
+  .card .how { text-align: left; font-size: 14px; line-height: 1.6; color: #345; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Curling game: drag to aim, hold throw to charge power, sweep while sliding"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<div id="hud"></div>
+<div id="overlay" hidden></div>
+<script>
+
+// ---- config.js ----
+// config.js — constants, difficulties, modes and bilingual strings.
+// One job: everything tunable lives here, no game logic.
+const SHEET = {
+  width: 720,          // logical sheet width (px in canvas space)
+  height: 1180,
+  houseR: 150,         // 12-foot ring radius, logical px
+  buttonR: 14,
+  stoneR: 20,
+  hogY: 300,           // hog line: stones stopping below it are burned
+  hackY: 1120,         // delivery hack (throw line)
+  teeY: 180,           // button / tee line
+};
+const PHYSICS = {
+  friction: 150,       // px/s^2 base deceleration (full power stops just past the house)
+  sweepFriction: 85,   // while sweeping
+  spinCurve: 26,       // px/s^2 lateral accel per unit spin
+  maxSpeed: 620,       // px/s at full power
+  minSpeed: 180,
+  restitution: 0.82,
+};
+const DIFFS = {
+  easy:      { label: 'Easy',      aimErr: 58, powerErr: 0.16, thinkMs: 700 },
+  normal:    { label: 'Normal',    aimErr: 34, powerErr: 0.10, thinkMs: 900 },
+  hard:      { label: 'Hard',      aimErr: 18, powerErr: 0.06, thinkMs: 1100 },
+  legend:    { label: 'Legend',    aimErr: 8,  powerErr: 0.03, thinkMs: 1300 },
+};
+const TOURNAMENT = [
+  { name: 'Polaris',  diff: 'normal', ice: 'normal' },
+  { name: 'Glacier',  diff: 'hard',   ice: 'fast' },
+  { name: 'Aurora',   diff: 'legend', ice: 'fast' },
+];
+const CHALLENGE = [
+  { name: 'First Draw',    target: 1, stones: 2, note: 'Land one stone in the house.' },
+  { name: 'Guard Wall',    target: 1, stones: 3, note: 'Guard, then draw behind it.' },
+  { name: 'Double Takeout',target: 2, stones: 3, note: 'Knock two rivals out of the house.' },
+  { name: 'Button Shot',   target: 1, stones: 2, note: 'Stop within 0.4 m of the button.' },
+  { name: 'Freeze',        target: 1, stones: 3, note: 'Freeze onto the rival stone.' },
+  { name: 'Champion End',  target: 2, stones: 4, note: 'Score two in one end.' },
+];
+// I18N: every visible string goes through t(). No external fonts, no network.
+const STRINGS = {
+  en: {
+    title: 'CURLING', sub: 'Ice · Stone · Glory',
+    vsCpu: 'Vs Computer', twoPlayer: 'Two Players', tournament: 'Tournament', challenge: 'Challenge',
+    start: 'Start match', difficulty: 'Difficulty', ends: 'Ends', stones: 'Stones / end',
+    play: 'Play', how: 'How to play', sound: 'Sound', lang: '中文',
+    aim: 'Drag the sheet to aim · spin ← →', power: 'Hold THROW to charge, release to throw',
+    sweep: 'SWEEP', throw: 'THROW', coach: 'Coach', tip: 'Tip',
+    you: 'You', cpu: 'CPU', p1: 'Red', p2: 'Yellow',
+    end: 'End', score: 'Score', hammer: 'Hammer', ice: 'Ice',
+    slow: 'Slow', normalIce: 'Normal', fast: 'Fast',
+    winRate: 'Win rate', counting: 'counting', draw: 'Draw', guard: 'Guard', takeout: 'Takeout',
+    great: 'Great shot!', good: 'Good shot', ok: 'On the sheet', miss: 'Missed',
+    burned: 'Burned — short of the hog line!', out: 'Out of play',
+    endScore: 'End score', final: 'Final', champion: 'CHAMPION!', win: 'You win!', lose: 'CPU wins',
+    drawGame: 'Draw game', again: 'Play again', menu: 'Menu', resume: 'Resume', pause: 'Pause',
+    replay: 'Replay', next: 'Next end', nextRound: 'Next round', nextStage: 'Next stage',
+    stage: 'Stage', round: 'Round', quarter: 'Quarter-final', semi: 'Semi-final', finalRound: 'Final',
+    coachDraw: 'Draw to the button — soft power, no spin.',
+    coachGuard: 'Guard in front of the house to protect your stone.',
+    coachTakeout: 'Takeout! Aim at the rival stone, full power.',
+    coachFreeze: 'Freeze onto the rival stone — gentle power.',
+    howText: '1 Drag to aim. 2 Pick spin. 3 Hold THROW to charge power, release to throw. 4 Hold SWEEP while sliding to go further and straighter. Stones stopping short of the hog line are burned. Closest stones in the house score.',
+  },
+  zh: {
+    title: '冰壶', sub: '冰 · 壶 · 荣耀',
+    vsCpu: '对战电脑', twoPlayer: '双人对战', tournament: '锦标赛', challenge: '挑战赛',
+    start: '开始比赛', difficulty: '难度', ends: '局数', stones: '每局壶数',
+    play: '开始', how: '玩法', sound: '音效', lang: 'EN',
+    aim: '拖动冰面瞄准 · 旋转 ← →', power: '按住投壶蓄力，松开投出',
+    sweep: '擦冰', throw: '投壶', coach: '教练', tip: '建议',
+    you: '你', cpu: '电脑', p1: '红方', p2: '黄方',
+    end: '局', score: '比分', hammer: '后手', ice: '冰面',
+    slow: '慢冰', normalIce: '常速', fast: '快冰',
+    winRate: '胜率', counting: '得分', draw: '进营', guard: '占位', takeout: '击打',
+    great: '漂亮！', good: '好球', ok: '在冰面上', miss: '没进',
+    burned: '犯规——没过前掷线！', out: '出界',
+    endScore: '本局得分', final: '最终', champion: '冠军！', win: '你赢了！', lose: '电脑获胜',
+    drawGame: '平局', again: '再来一局', menu: '主菜单', resume: '继续', pause: '暂停',
+    replay: '回放', next: '下一局', nextRound: '下一轮', nextStage: '下一关',
+    stage: '关', round: '轮', quarter: '四分之一决赛', semi: '半决赛', finalRound: '决赛',
+    coachDraw: '进营打到圆心——轻力，不旋转。',
+    coachGuard: '在圆垒前占位，保护你的壶。',
+    coachTakeout: '击打！瞄准对方的壶，全力投。',
+    coachFreeze: '轻轻贴住对方的壶——轻力。',
+    howText: '1 拖动瞄准。2 选择旋转。3 按住投壶蓄力，松开投出。4 滑行时按住擦冰可以更远更直。没过前掷线的壶犯规出局。圆垒里离圆心最近的壶得分。',
+  },
+};
+function t(lang, key) { return (STRINGS[lang] && STRINGS[lang][key]) || STRINGS.en[key] || key; }
+
+// ---- random.js ----
+// random.js — small seeded RNG so matches are reproducible and ice can vary per end.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function pickIce(rng) {
+  // Returns { key, frictionMul, labelKey } — ice speed changes every end.
+  const r = rng();
+  if (r < 0.3) return { key: 'slow', frictionMul: 1.22, labelKey: 'slow' };
+  if (r < 0.75) return { key: 'normal', frictionMul: 1.0, labelKey: 'normalIce' };
+  return { key: 'fast', frictionMul: 0.82, labelKey: 'fast' };
+}
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function dist(x1, y1, x2, y2) { return Math.hypot(x2 - x1, y2 - y1); }
+// Distance on the sheet in metres: 1 m ≈ 45 logical px (house radius 150px ≈ 3.3 m is generous for play).
+function pxToM(px) { return px / 45; }
+
+// ---- world.js ----
+// world.js — the sheet: stones, sliding physics, collisions, hog line, scoring.
+// Pure logic, no DOM, no canvas. main.js owns turns; this owns the physics.
+
+function makeStone(team, x, y) {
+  return { team, x, y, vx: 0, vy: 0, spin: 0, moving: false, burned: false, out: false };
+}
+function makeWorld() {
+  return { stones: [], active: null, settled: [] };
+}
+// Launch a stone from the hack toward a target, with power 0..1 and spin -1..1.
+function launch(world, team, targetX, power, spin, ice) {
+  const s = makeStone(team, SHEET.width / 2, SHEET.hackY);
+  const speed = PHYSICS.minSpeed + power * (PHYSICS.maxSpeed - PHYSICS.minSpeed);
+  const dx = targetX - s.x, dy = SHEET.teeY - s.y;
+  const len = Math.hypot(dx, dy) || 1;
+  s.vx = (dx / len) * speed; s.vy = (dy / len) * speed;
+  s.spin = spin; s.moving = true;
+  world.stones.push(s); world.active = s;
+  return s;
+}
+function step(world, dt, sweeping, ice) {
+  const a = world.active;
+  if (!a || !a.moving) return false;
+  const fr = (sweeping ? PHYSICS.sweepFriction : PHYSICS.friction) * (ice ? ice.frictionMul : 1);
+  const speed = Math.hypot(a.vx, a.vy);
+  if (speed > 1) {
+    // friction opposite velocity
+    const dec = fr * dt;
+    const ns = Math.max(0, speed - dec);
+    a.vx *= ns / speed; a.vy *= ns / speed;
+    // spin curves the stone sideways while it still moves; sweeping straightens it
+    const curve = PHYSICS.spinCurve * a.spin * (sweeping ? 0.35 : 1);
+    a.vx += curve * dt * (a.vy < 0 ? 1 : -1);
+  }
+  a.x += a.vx * dt; a.y += a.vy * dt;
+  // side walls: gentle bounce, keeps stones on the sheet
+  if (a.x < SHEET.stoneR + 6) { a.x = SHEET.stoneR + 6; a.vx = Math.abs(a.vx) * 0.5; }
+  if (a.x > SHEET.width - SHEET.stoneR - 6) { a.x = SHEET.width - SHEET.stoneR - 6; a.vx = -Math.abs(a.vx) * 0.5; }
+  // collide with resting stones (elastic-ish circle collision)
+  for (const o of world.stones) {
+    if (o === a || o.moving) continue;
+    const d = dist(a.x, a.y, o.x, o.y);
+    const min = SHEET.stoneR * 2;
+    if (d > 0 && d < min) {
+      const nx = (o.x - a.x) / d, ny = (o.y - a.y) / d;
+      const push = (min - d) / 2;
+      o.x += nx * push; o.y += ny * push; a.x -= nx * push; a.y -= ny * push;
+      // transfer momentum along the normal
+      const rel = (a.vx - 0) * nx + (a.vy - 0) * ny;
+      if (rel < 0) {
+        const imp = -rel * (1 + PHYSICS.restitution) / 2;
+        // resting stone takes most of the hit, thrower keeps a little
+        o.vx = nx * imp * 1.4; o.vy = ny * imp * 1.4; o.moving = true;
+        a.vx += nx * imp * 0.4; a.vy += ny * imp * 0.4;
+      }
+    }
+  }
+  // nudge any stones knocked loose, then stop them with friction too
+  for (const o of world.stones) {
+    if (o === a || !o.moving) continue;
+    const sp = Math.hypot(o.vx, o.vy);
+    if (sp <= 2) { o.vx = 0; o.vy = 0; o.moving = false; continue; }
+    const dec = fr * dt; const ns = Math.max(0, sp - dec);
+    o.vx *= ns / sp; o.vy *= ns / sp; o.x += o.vx * dt; o.y += o.vy * dt;
+  }
+  // back of the sheet / out the top: stone is out — and it has settled (turn advances)
+  if (a.y < 20 || a.y > SHEET.height + 40 || a.x < -30 || a.x > SHEET.width + 30) {
+    a.moving = false; a.out = true;
+    return true; // settled (out)
+  }
+  if (Math.hypot(a.vx, a.vy) <= 2) {
+    a.vx = 0; a.vy = 0; a.moving = false;
+    // hog line: a stone that stops short of it is burned and removed
+    if (a.y > SHEET.hogY) { a.burned = true; }
+    return true; // settled
+  }
+  return false;
+}
+function anyMoving(world) { return world.stones.some((s) => s.moving); }
+function houseStones(world) {
+  return world.stones.filter((s) => !s.burned && !s.out &&
+    dist(s.x, s.y, SHEET.width / 2, SHEET.teeY) <= SHEET.houseR + SHEET.stoneR);
+}
+function distanceToButton(s) { return dist(s.x, s.y, SHEET.width / 2, SHEET.teeY); }
+// Score an end: team with the closest stone in the house scores 1 per stone
+// closer than the opponent's closest. Returns { winner: 'red'|'yellow'|null, points, counts }.
+function scoreEnd(world) {
+  const inHouse = houseStones(world).sort((a, b) => distanceToButton(a) - distanceToButton(b));
+  if (inHouse.length === 0) return { winner: null, points: 0, counts: { red: 0, yellow: 0 } };
+  const best = inHouse[0];
+  const opp = inHouse.find((s) => s.team !== best.team);
+  const oppD = opp ? distanceToButton(opp) : Infinity;
+  const scoring = inHouse.filter((s) => s.team === best.team && distanceToButton(s) < oppD);
+  return {
+    winner: best.team, points: scoring.length,
+    counts: { red: inHouse.filter((s) => s.team === 'red').length, yellow: inHouse.filter((s) => s.team === 'yellow').length },
+  };
+}
+function rateShot(dM) {
+  if (dM < 0.35) return 'S';
+  if (dM < 0.9) return 'A';
+  if (dM < 1.8) return 'B';
+  return 'C';
+}
+function winRateEstimate(scoreRed, scoreYellow, endsLeft, hammer) {
+  // Simple live estimate: lead matters more late in the game.
+  const lead = scoreRed - scoreYellow;
+  let p = 0.5 + lead * 0.11 + (endsLeft <= 1 ? lead * 0.06 : 0) + (hammer ? 0.03 : -0.03);
+  return clamp(p, 0.04, 0.96);
+}
+
+// ---- shots.js ----
+// shots.js — shot presets and coach suggestions. Pure decisions, no rendering.
+
+// Presets return { targetX, power, spin, kind } for the current sheet state.
+function presetDraw() { return { targetX: SHEET.width / 2, power: 0.78, spin: 0, kind: 'draw' }; }
+function presetGuard() { return { targetX: SHEET.width / 2 - 70, power: 0.63, spin: 0, kind: 'guard' }; }
+function presetTakeout(target) {
+  return { targetX: target ? target.x : SHEET.width / 2, power: 0.95, spin: 0, kind: 'takeout' };
+}
+function presetFreeze(target) {
+  return { targetX: target ? target.x : SHEET.width / 2, power: 0.78, spin: 0, kind: 'draw' };
+}
+// Coach: pick the best simple plan from the sheet. Returns { kind, key, targetX, power, spin }.
+function coachSuggest(world, team) {
+  const mine = houseStones(world).filter((s) => s.team === team);
+  const rival = houseStones(world).filter((s) => s.team !== team)
+    .sort((a, b) => distanceToButton(a) - distanceToButton(b));
+  if (rival.length > 0) {
+    const r = rival[0];
+    if (distanceToButton(r) < 45) return { kind: 'takeout', key: 'coachTakeout', ...presetTakeout(r) };
+    return { kind: 'draw', key: 'coachFreeze', ...presetFreeze(r) };
+  }
+  if (mine.length === 0) return { kind: 'draw', key: 'coachDraw', ...presetDraw() };
+  return { kind: 'guard', key: 'coachGuard', ...presetGuard() };
+}
+// CPU plan: same coach logic, with difficulty error applied in main.js.
+function cpuPlan(world, team, diff) {
+  const plan = coachSuggest(world, team);
+  const err = diff.aimErr || 20;
+  // Deterministic-ish error: caller adds its own jitter; keep plan clean here.
+  return { ...plan, aimErr: err };
+}
+
+// ---- input.js ----
+// input.js — pointer input: drag to aim, spin buttons, hold-to-charge power, sweep.
+// Owns only input state; main.js decides what a throw does.
+function makeInput() {
+  return {
+    aimX: 360, spin: 0, power: 0, charging: false,
+    dragging: false, sweeping: false,
+  };
+}
+// Convert a pointer event on the canvas to sheet coordinates.
+function toSheet(ev, canvas, sheetW, sheetH) {
+  const r = canvas.getBoundingClientRect();
+  const x = ((ev.clientX - r.left) / r.width) * sheetW;
+  const y = ((ev.clientY - r.top) / r.height) * sheetH;
+  return { x, y };
+}
+function bindInput(canvas, input, onThrow) {
+  canvas.addEventListener('pointerdown', (ev) => {
+    input.dragging = true;
+    const p = toSheet(ev, canvas, 720, 1180);
+    input.aimX = Math.max(40, Math.min(680, p.x));
+    canvas.setPointerCapture(ev.pointerId);
+  });
+  canvas.addEventListener('pointermove', (ev) => {
+    if (!input.dragging) return;
+    const p = toSheet(ev, canvas, 720, 1180);
+    input.aimX = Math.max(40, Math.min(680, p.x));
+  });
+  canvas.addEventListener('pointerup', () => { input.dragging = false; });
+  canvas.addEventListener('pointercancel', () => { input.dragging = false; });
+  return { onThrow };
+}
+
+// ---- render.js ----
+// render.js — canvas drawing: ice, house rings, hog line, stones, trajectory, landing marker.
+// No game logic; it only paints the world it is given.
+
+function drawSheet(ctx, W, H, world, aim, opts) {
+  // Fit the sheet between the top HUD (~70px) and bottom controls (~80px).
+  const availH = H - 150;
+  const sx = W / SHEET.width, sy = availH / SHEET.height;
+  const s = Math.min(sx, sy);
+  const ox = (W - SHEET.width * s) / 2, oy = 70 + (availH - SHEET.height * s) / 2;
+  ctx.save(); ctx.translate(ox, oy); ctx.scale(s, s);
+  // ice
+  const g = ctx.createLinearGradient(0, 0, 0, SHEET.height);
+  g.addColorStop(0, '#cfe8f5'); g.addColorStop(0.5, '#e8f4fa'); g.addColorStop(1, '#bcd9ea');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, SHEET.width, SHEET.height);
+  // sheet side lines
+  ctx.strokeStyle = 'rgba(20,60,90,0.25)'; ctx.lineWidth = 3;
+  ctx.strokeRect(14, 10, SHEET.width - 28, SHEET.height - 20);
+  // hog line
+  ctx.strokeStyle = '#c0392b'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(20, SHEET.hogY); ctx.lineTo(SHEET.width - 20, SHEET.hogY); ctx.stroke();
+  ctx.fillStyle = '#c0392b'; ctx.font = 'bold 20px sans-serif';
+  ctx.fillText('HOG', 28, SHEET.hogY - 10);
+  // house rings (12ft blue, 8ft white, 4ft red, button)
+  const cx = SHEET.width / 2, cy = SHEET.teeY;
+  const rings = [
+    [SHEET.houseR, '#2e6fb0'], [SHEET.houseR * 0.66, '#ffffff'],
+    [SHEET.houseR * 0.36, '#d64541'], [SHEET.buttonR, '#ffffff'],
+  ];
+  for (const [r, col] of rings) {
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fillStyle = col; ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.15)'; ctx.lineWidth = 2; ctx.stroke();
+  }
+  // centre line
+  ctx.strokeStyle = 'rgba(20,60,90,0.35)'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(cx, 10); ctx.lineTo(cx, SHEET.height - 10); ctx.stroke();
+  // hack
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(cx - 34, SHEET.hackY - 8, 68, 16);
+  // trajectory preview + landing marker
+  if (aim && aim.show) {
+    ctx.setLineDash([10, 8]); ctx.strokeStyle = 'rgba(30,80,140,0.7)'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(cx, SHEET.hackY);
+    ctx.quadraticCurveTo(aim.x, (SHEET.hackY + SHEET.teeY) / 2 + (aim.spin || 0) * 40, aim.x, SHEET.teeY);
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(aim.x, SHEET.teeY, 26, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(30,80,140,0.85)'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = 'rgba(30,80,140,0.9)'; ctx.font = 'bold 18px sans-serif';
+    ctx.fillText(`${aim.distM.toFixed(2)} m`, aim.x + 32, SHEET.teeY + 6);
+  }
+  // stones
+  for (const st of world.stones) {
+    if (st.burned || st.out) continue;
+    const col = st.team === 'red' ? '#d63031' : '#f5c542';
+    const edge = st.team === 'red' ? '#8e1f1f' : '#a67c00';
+    ctx.beginPath(); ctx.arc(st.x, st.y, SHEET.stoneR, 0, Math.PI * 2);
+    ctx.fillStyle = col; ctx.fill(); ctx.lineWidth = 3; ctx.strokeStyle = edge; ctx.stroke();
+    ctx.beginPath(); ctx.arc(st.x, st.y, 9, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.85)'; ctx.fill();
+    ctx.beginPath(); ctx.arc(st.x, st.y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = edge; ctx.fill();
+    if (st === world.active && st.moving) {
+      ctx.beginPath(); ctx.arc(st.x, st.y, SHEET.stoneR + 7, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3; ctx.stroke();
+    }
+  }
+  ctx.restore();
+  return { s, ox, oy };
+}
+function drawPower(ctx, W, H, power) {
+  const w = Math.min(420, W * 0.6), x = (W - w) / 2, y = H - 118, h = 16;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(x - 4, y - 4, w + 8, h + 8);
+  ctx.fillStyle = '#1e293b'; ctx.fillRect(x, y, w, h);
+  const col = power < 0.5 ? '#22c55e' : power < 0.8 ? '#f59e0b' : '#ef4444';
+  ctx.fillStyle = col; ctx.fillRect(x, y, w * power, h);
+}
+
+// ---- sound.js ----
+// sound.js — tiny WebAudio synth, no audio files, no network.
+let actx = null, enabled = true;
+function setSound(v) { enabled = v; }
+function isSound() { return enabled; }
+function ac() {
+  if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return null; } }
+  if (actx && actx.state === 'suspended') actx.resume();
+  return actx;
+}
+function tone(freq, dur, type = 'sine', vol = 0.12) {
+  if (!enabled) return;
+  const c = ac(); if (!c) return;
+  const o = c.createOscillator(), g = c.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol, c.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
+  o.connect(g); g.connect(c.destination); o.start(); o.stop(c.currentTime + dur);
+}
+const sfx = {
+  throw() { tone(220, 0.18, 'triangle', 0.15); },
+  slide() { tone(140, 0.3, 'sine', 0.05); },
+  hit() { tone(180, 0.12, 'square', 0.12); tone(90, 0.15, 'triangle', 0.12); },
+  good() { tone(523, 0.15, 'sine', 0.14); setTimeout(() => tone(659, 0.2, 'sine', 0.14), 110); },
+  great() { tone(523, 0.12, 'sine', 0.14); setTimeout(() => tone(659, 0.12, 'sine', 0.14), 100); setTimeout(() => tone(784, 0.25, 'sine', 0.16), 200); },
+  miss() { tone(196, 0.25, 'sawtooth', 0.06); },
+  end() { tone(392, 0.2, 'sine', 0.14); setTimeout(() => tone(523, 0.3, 'sine', 0.14), 160); },
+};
+
+// ---- main.js ----
+// main.js — game state machine, turns, CPU, scoring, HUD. Core version:
+// Vs Computer + Two Players, drag aim, spin, hold-to-charge power, sweep,
+// collisions, hog line, coach tips, S/A/B ratings, bilingual, sound.
+// Tournament / challenge modes were cut for the Round 2 deadline.
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+const overlay = document.getElementById('overlay');
+const statusEl = document.getElementById('status');
+let lang = 'en';
+let rng = mulberry32((Date.now() % 100000) + 7);
+const input = makeInput();
+
+const G = {
+  screen: 'menu', mode: 'cpu', diff: 'normal', endsTotal: 4, stonesPerEnd: 4,
+  end: 1, score: { red: 0, yellow: 0 }, turn: 'red', thrown: 0,
+  world: makeWorld(), ice: { key: 'normal', frictionMul: 1, labelKey: 'normalIce' },
+  tipsLeft: 3, lastRating: '', message: '', paused: false,
+  stats: { s: 0, a: 0, b: 0, c: 0 }, trail: [],
+};
+function teamName(team) {
+  if (G.mode === 'cpu') return team === 'red' ? t(lang, 'you') : t(lang, 'cpu');
+  return team === 'red' ? t(lang, 'p1') : t(lang, 'p2');
+}
+function say(msg) { G.message = msg; if (statusEl) statusEl.textContent = msg; }
+function resize() {
+  canvas.width = window.innerWidth; canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize); resize();
+bindInput(canvas, input, null);
+
+// --- menu ---
+function menuHTML() {
+  return `<div class="card">
+    <h1>${t(lang, 'title')}</h1><p class="sub">${t(lang, 'sub')}</p>
+    <div class="row"><button id="mCpu" class="big">${t(lang, 'vsCpu')}</button>
+    <button id="m2p" class="big">${t(lang, 'twoPlayer')}</button></div>
+    <label>${t(lang, 'difficulty')} <select id="mDiff">
+      <option value="easy">Easy</option><option value="normal" selected>Normal</option>
+      <option value="hard">Hard</option><option value="legend">Legend</option></select></label>
+    <label>${t(lang, 'ends')} <select id="mEnds"><option value="2">2</option><option value="4" selected>4</option><option value="6">6</option></select></label>
+    <label>${t(lang, 'stones')} <select id="mStones"><option value="2">2</option><option value="4" selected>4</option><option value="6">6</option></select></label>
+    <div class="row"><button id="mStart" class="primary">${t(lang, 'start')}</button>
+    <button id="mHow">${t(lang, 'how')}</button>
+    <button id="mLang">${t(lang, 'lang')}</button>
+    <button id="mSound">${t(lang, 'sound')}: ${isSound() ? 'ON' : 'OFF'}</button></div>
+    <p class="how" id="mHowText" hidden>${t(lang, 'howText')}</p>
+  </div>`;
+}
+function showMenu() {
+  G.screen = 'menu'; overlay.innerHTML = menuHTML(); overlay.hidden = false;
+  document.getElementById('mCpu').onclick = () => { G.mode = 'cpu'; showMenu(); };
+  document.getElementById('m2p').onclick = () => { G.mode = 'twoPlayer'; showMenu(); };
+  document.getElementById('mStart').onclick = startMatch;
+  document.getElementById('mHow').onclick = () => { const e = document.getElementById('mHowText'); e.hidden = !e.hidden; };
+  document.getElementById('mLang').onclick = () => { lang = lang === 'en' ? 'zh' : 'en'; showMenu(); };
+  document.getElementById('mSound').onclick = (e) => { setSound(!isSound()); e.target.textContent = `${t(lang, 'sound')}: ${isSound() ? 'ON' : 'OFF'}`; };
+  document.querySelectorAll('#mCpu,#m2p').forEach(b => b.classList.remove('sel'));
+  document.getElementById(G.mode === 'cpu' ? 'mCpu' : 'm2p').classList.add('sel');
+}
+function startMatch() {
+  G.diff = document.getElementById('mDiff').value;
+  G.endsTotal = parseInt(document.getElementById('mEnds').value, 10);
+  G.stonesPerEnd = parseInt(document.getElementById('mStones').value, 10);
+  G.end = 1; G.score = { red: 0, yellow: 0 }; G.tipsLeft = 3; G.stats = { s: 0, a: 0, b: 0, c: 0 };
+  G.screen = 'play'; overlay.hidden = true; startEnd();
+}
+function startEnd() {
+  G.world = makeWorld(); G.thrown = 0; G.turn = 'red';
+  G.ice = pickIce(rng);
+  G.trail = [];
+  say(`${t(lang, 'end')} ${G.end} · ${t(lang, 'ice')}: ${t(lang, G.ice.labelKey)}`);
+  buildHUD(); maybeCpu();
+}
+
+// --- HUD + throw ---
+function buildHUD() {
+  const endsLeft = G.endsTotal - G.end;
+  const wr = winRateEstimate(G.score.red, G.score.yellow, endsLeft, G.turn === 'red');
+  hud.innerHTML = `<div class="hudbar">
+    <span>🔴 ${teamName('red')} ${G.score.red} · 🟡 ${teamName('yellow')} ${G.score.yellow}</span>
+    <span>${t(lang, 'end')} ${G.end}/${G.endsTotal} · ${t(lang, 'ice')}: ${t(lang, G.ice.labelKey)}</span>
+    <span>${t(lang, 'winRate')}: ${Math.round(wr * 100)}%</span>
+    <span>${t(lang, 'hammer')}: ${teamName(G.thrown % 2 === 0 ? 'yellow' : 'red')}</span>
+    <button id="hCoach">${t(lang, 'coach')} (${G.tipsLeft})</button>
+    <button id="hPause">${t(lang, 'pause')}</button>
+    <button id="hLang">${t(lang, 'lang')}</button>
+  </div>
+  <div class="msg">${G.message} ${G.lastRating ? '· ' + G.lastRating : ''}</div>
+  <div class="controls">
+    <button id="spinL">⟲ -1</button><button id="spin0">0</button><button id="spinR">+1 ⟳</button>
+    <span>${t(lang, 'aim')}</span>
+    <button id="throwBtn">${t(lang, 'throw')}</button>
+    <button id="sweepBtn" disabled>${t(lang, 'sweep')}</button>
+  </div>`;
+  document.getElementById('hCoach').onclick = useCoach;
+  document.getElementById('hPause').onclick = () => { G.paused = !G.paused; say(G.paused ? t(lang, 'pause') : t(lang, 'resume')); };
+  document.getElementById('hLang').onclick = () => { lang = lang === 'en' ? 'zh' : 'en'; buildHUD(); };
+  document.getElementById('spinL').onclick = () => { input.spin = -1; };
+  document.getElementById('spin0').onclick = () => { input.spin = 0; };
+  document.getElementById('spinR').onclick = () => { input.spin = 1; };
+  const tb = document.getElementById('throwBtn');
+  tb.addEventListener('pointerdown', (e) => { e.preventDefault(); input.charging = true; input.power = 0; });
+  tb.addEventListener('pointerup', () => { if (input.charging) { input.charging = false; doThrow(input.power, input.spin); } });
+  const sb = document.getElementById('sweepBtn');
+  sb.addEventListener('pointerdown', () => { input.sweeping = true; });
+  sb.addEventListener('pointerup', () => { input.sweeping = false; });
+  sb.addEventListener('pointerleave', () => { input.sweeping = false; });
+}
+function useCoach() {
+  if (G.tipsLeft <= 0 || G.screen !== 'play') return;
+  G.tipsLeft--;
+  const plan = coachSuggest(G.world, G.turn);
+  input.aimX = plan.targetX; input.spin = plan.spin || 0;
+  say(`${t(lang, 'coach')}: ${t(lang, plan.key)}`);
+  sfx.good(); buildHUD();
+}
+function isHumanTurn() { return G.mode === 'twoPlayer' || G.turn === 'red'; }
+function doThrow(power, spin) {
+  if (G.screen !== 'play' || G.paused || !isHumanTurn() || anyMoving(G.world)) return;
+  power = Math.max(0.15, Math.min(1, power || 0.6));
+  launch(G.world, G.turn, input.aimX, power, spin, G.ice);
+  input.power = 0;
+  sfx.throw();
+  document.getElementById('sweepBtn').disabled = false;
+  G.trail.push({ x: G.world.active.x, y: G.world.active.y });
+}
+function maybeCpu() {
+  if (G.mode !== 'cpu' || G.turn !== 'yellow' || G.screen !== 'play') return;
+  const diff = DIFFS[G.diff];
+  setTimeout(() => {
+    if (G.screen !== 'play' || G.turn !== 'yellow') return;
+    const plan = coachSuggest(G.world, 'yellow');
+    const jitter = (rng() - 0.5) * 2 * diff.aimErr;
+    const power = clamp(plan.power + (rng() - 0.5) * 2 * diff.powerErr, 0.2, 1);
+    launch(G.world, 'yellow', plan.targetX + jitter, power, 0, G.ice);
+    sfx.throw();
+    const sb = document.getElementById('sweepBtn'); if (sb) sb.disabled = false;
+  }, diff.thinkMs);
+}
+// --- settling, scoring, ends ---
+function onSettled() {
+  const sb = document.getElementById('sweepBtn'); if (sb) sb.disabled = true;
+  input.sweeping = false;
+  const st = G.world.active;
+  if (st) {
+    const dM = pxToM(distanceToButton(st));
+    if (st.burned) { say(t(lang, 'burned')); sfx.miss(); }
+    else if (st.out) { say(t(lang, 'out')); sfx.miss(); }
+    else {
+      const r = rateShot(dM);
+      G.lastRating = r;
+      if (G.turn === 'red') G.stats[r.toLowerCase()] = (G.stats[r.toLowerCase()] || 0) + 1;
+      say(`${r === 'S' ? t(lang, 'great') : r === 'A' ? t(lang, 'good') : t(lang, 'ok')} · ${dM.toFixed(2)} m`);
+      if (r === 'S') sfx.great(); else if (r === 'A') sfx.good(); else sfx.hit();
+    }
+  }
+  G.thrown++;
+  G.turn = G.turn === 'red' ? 'yellow' : 'red';
+  const total = G.stonesPerEnd * 2;
+  if (G.thrown >= total) { finishEnd(); return; }
+  buildHUD(); maybeCpu();
+}
+function finishEnd() {
+  const r = scoreEnd(G.world);
+  if (r.winner) G.score[r.winner] += r.points;
+  say(`${t(lang, 'endScore')}: ${r.winner ? teamName(r.winner) + ' +' + r.points : '0-0'}`);
+  sfx.end(); buildHUD();
+  G.screen = 'end';
+  overlay.hidden = false;
+  const done = G.end >= G.endsTotal;
+  overlay.innerHTML = `<div class="card"><h2>${t(lang, 'endScore')}</h2>
+    <p>🔴 ${G.score.red} — ${G.score.yellow} 🟡</p>
+    <p>${r.winner ? teamName(r.winner) + ' +' + r.points : t(lang, 'drawGame')}</p>
+    <button id="eNext" class="primary">${done ? t(lang, 'final') : t(lang, 'next')}</button>
+    <button id="eMenu">${t(lang, 'menu')}</button></div>`;
+  document.getElementById('eMenu').onclick = () => { overlay.hidden = true; showMenu(); };
+  document.getElementById('eNext').onclick = () => {
+    overlay.hidden = true;
+    if (done) { showFinal(); return; }
+    G.end++; G.screen = 'play'; startEnd();
+  };
+}
+function showFinal() {
+  G.screen = 'final';
+  const win = G.score.red > G.score.yellow, draw = G.score.red === G.score.yellow;
+  overlay.hidden = false;
+  overlay.innerHTML = `<div class="card"><h2>${draw ? t(lang, 'drawGame') : win ? t(lang, 'win') : t(lang, 'lose')}</h2>
+    <p>🔴 ${G.score.red} — ${G.score.yellow} 🟡</p>
+    <p>S ${G.stats.s || 0} · A ${G.stats.a || 0} · B ${G.stats.b || 0}</p>
+    <button id="fAgain" class="primary">${t(lang, 'again')}</button>
+    <button id="fMenu">${t(lang, 'menu')}</button></div>`;
+  document.getElementById('fAgain').onclick = () => { overlay.hidden = true; startMatch(); };
+  document.getElementById('fMenu').onclick = () => { overlay.hidden = true; showMenu(); };
+}
+// --- render loop ---
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (!G.paused && G.screen === 'play') {
+    if (input.charging) input.power = Math.min(1, input.power + dt * 0.9);
+    const wasMoving = anyMoving(G.world);
+    if (wasMoving) {
+      const settled = step(G.world, dt, input.sweeping, G.ice);
+      if (settled) onSettled();
+    }
+    const aimDist = pxToM(Math.abs(input.aimX - SHEET.width / 2));
+    drawSheet(ctx, canvas.width, canvas.height, G.world,
+      { show: !anyMoving(G.world) && isHumanTurn(), x: input.aimX, spin: input.spin, distM: aimDist }, {});
+    drawPower(ctx, canvas.width, canvas.height, input.power);
+  } else if (G.screen !== 'menu') {
+    drawSheet(ctx, canvas.width, canvas.height, G.world, null, {});
+  }
+  requestAnimationFrame(loop);
+}
+showMenu();
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
